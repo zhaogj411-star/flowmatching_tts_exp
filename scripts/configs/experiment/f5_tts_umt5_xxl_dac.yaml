@@ -1,0 +1,124 @@
+# @package _global_
+
+project_name: f5_tts_umt5_xxl_dac
+tags: ["tts", "flowmatching", "f5-tts", "umt5_xxl", "dac"]
+seed: null
+resume_from_ckpt: null
+pretrain_ckpt_path: null
+checkpoint_every_n_train_steps: 1000
+
+audio_codec:
+  _target_: scripts.f5_tts.representations.audio.DACAudioCodec
+  dac_path: ${paths.root_dir}/ckpts/dac/vae_128d_48k.pth
+  sample_rate: 48000
+  hop_length: 960
+  feature_dim: 128
+  audio_channels: 1
+  max_frames: 1500
+  load_model: false
+  mean_scale: 0.0287586779
+  std_scale: 1.1922989462
+
+text_encoder:
+  _target_: scripts.f5_tts.representations.text.UMT5TextEncoder
+  model_name: google/umt5-xxl
+  model_dir: ${paths.root_dir}/ckpts/models--google--umt5-xxl
+  cache_dir: null
+  max_length: 512
+  dtype: float16
+  local_files_only: true
+  output_dim: 4096
+  normalize: true
+
+data:
+  _target_: scripts.f5_tts.dataset.F5TTSDataModule
+  dataset:
+    _target_: scripts.f5_tts.dataset.F5TTSCustomDataset
+    data_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/flowmatching_tts_exp/data/zh_en_100k_char
+    audio_type: raw
+    preprocessed_audio: false
+    target_sample_rate: ${audio_codec.sample_rate}
+    hop_length: ${audio_codec.hop_length}
+    feature_dim: ${audio_codec.feature_dim}
+  pin_memory: true
+  train_batch_size: 12
+  batch_size_type: sample
+  max_samples: 12
+  repeat: 1
+  num_workers: 8
+  prefetch_factor: 2
+  persistent_workers: true
+  split_seed: 666
+
+model:
+  _target_: scripts.f5_tts.model.build_f5_tts_model
+  name: F5TTS_UMT5_XXL_DAC
+  audio_codec: ${audio_codec}
+  text_encoder: ${text_encoder}
+  tokenizer: byte
+  vocab_path: null
+  tokenizer_path: null
+  pretrain_ckpt_path: null
+  load_ema: true
+  strict_load: false
+  backbone: DiT
+  arch:
+    dim: 1024
+    depth: 32
+    heads: 16
+    ff_mult: 2
+    text_dim: 512
+    text_mask_padding: true
+    text_embedding_average_upsampling: false
+    qk_norm: null
+    conv_layers: 4
+    pe_attn_head: null
+    attn_backend: torch
+    attn_mask_enabled: false
+    checkpoint_activations: false
+  cfm_kwargs:
+    sigma: 0.0
+    audio_drop_prob: 0.2
+    text_drop_prob: 0.2
+    frac_lengths_mask: [0.7, 1.0]
+
+trainer:
+  max_epochs: 5
+
+wrapper:
+  _target_: scripts.f5_tts.wrapper.F5TTSAccelerateTrainer
+  audio_codec:
+    _target_: scripts.f5_tts.representations.audio.DACAudioCodec
+    dac_path: ${audio_codec.dac_path}
+    sample_rate: ${audio_codec.sample_rate}
+    hop_length: ${audio_codec.hop_length}
+    feature_dim: ${audio_codec.feature_dim}
+    audio_channels: ${audio_codec.audio_channels}
+    max_frames: ${audio_codec.max_frames}
+    load_model: true
+    mean_scale: ${audio_codec.mean_scale}
+    std_scale: ${audio_codec.std_scale}
+  learning_rate: 2e-4
+  weight_decay: 0.0
+  num_warmup_updates: 0
+  noise_scheduler: null
+  bnb_optimizer: false
+  fused_adamw: false
+  use_lr_decay: true
+  use_ema: true
+  ema_beta: 0.9999
+  ema_update_after_step: 0
+  ema_update_every: 1
+  ema_include_online_model: false
+  log_samples: true
+  sample:
+    sample_dir: ${paths.output_dir}/samples
+    sample_every: ${checkpoint_every_n_train_steps}
+    sample_num: 1
+    steps: 32
+    cfg_strength: 2.0
+    continuation_prompt_fraction: 0.2
+    sway_sampling_coef: null
+    silence_seconds: 1
+    tts_split_on_punctuation: false
+    tts_sentence_silence_seconds: 0.25

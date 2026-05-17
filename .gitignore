@@ -1,0 +1,69 @@
+# Python caches / local tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.sii/
+
+# Virtual environments / packaging outputs
+.env
+.venv/
+env/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# Training data, checkpoints, logs, and generated outputs
+data/
+ckpts/
+checkpoints/
+logs/
+logs_lowdata/
+wandb/
+runs/
+outputs/
+results/
+temporary/
+
+# External reference repo artifacts
+F5-TTS-main/ckpts/
+F5-TTS-main/checkpoints/
+F5-TTS-main/runs/
+F5-TTS-main/data/
+F5-TTS-main/wandb/
+F5-TTS-main/results/
+
+# Large or generated model/data artifacts
+core
+core.*
+*.log
+*.jsonl
+*.csv.tmp
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.npy
+*.npz
+*.parquet
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.opus
+*.m4a
+*.aif
+*.aiff
+
+# OS files
+.DS_Store
+Thumbs.db

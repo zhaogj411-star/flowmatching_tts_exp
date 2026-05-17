@@ -1,0 +1,9 @@
+torch
+torchaudio
+transformers
+lightning
+hydra-core
+omegaconf
+ema-pytorch
+tqdm
+soundfile
