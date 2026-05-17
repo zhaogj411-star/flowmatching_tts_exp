@@ -13,7 +13,7 @@ import argparse
 from pathlib import Path
 
 import torch
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel
 
 
 def _default_checkpoint() -> Path:
@@ -75,8 +75,21 @@ def main() -> None:
     print(f"[test-tokenizer] checkpoint={ckpt}")
     print(f"[test-tokenizer] device={args.device}")
 
-    model = AutoModel.from_pretrained(str(ckpt), trust_remote_code=True).eval()
+    config = AutoConfig.from_pretrained(str(ckpt), trust_remote_code=True)
+    config.attention_implementation = "flash_attention_2"
+    if hasattr(config, "compute_dtype"):
+        config.compute_dtype = "bf16"
+    model = AutoModel.from_pretrained(str(ckpt), trust_remote_code=True, config=config).eval()
+    if hasattr(model, "set_attention_implementation"):
+        model.set_attention_implementation("flash_attention_2")
+    if hasattr(model, "set_compute_dtype"):
+        model.set_compute_dtype("bf16")
     model = model.to(args.device)
+    print(
+        "[test-tokenizer] attention_implementation="
+        f"{getattr(model.config, 'attention_implementation', 'unknown')}",
+        flush=True,
+    )
 
     sample_rate = int(model.sampling_rate)
     channels = int(model.config.number_channels)

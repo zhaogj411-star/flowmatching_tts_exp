@@ -16,10 +16,16 @@ if [[ ! -x "${TORCHRUN}" || ! -x "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 
-# 无分布式环境变量 → 本机 8 卡直接本地启动（如同 start_train.sh 风格）
+# 无分布式环境变量 → 本机多卡 torchrun 启动
 if [[ -z "${PET_NNODES:-}" && -z "${PET_NODE_RANK:-}" && -z "${PET_MASTER_ADDR:-}" && -z "${PET_MASTER_PORT:-}" && -z "${WORLD_SIZE:-}" && -z "${RANK:-}" && -z "${LOCAL_RANK:-}" ]]; then
-  exec "${PYTHON_BIN}" -m scripts.train \
+  NPROC_PER_NODE="${PET_NPROC_PER_NODE:-8}"
+  exec "${TORCHRUN}" \
+    --standalone \
+    --nnodes=1 \
+    --nproc_per_node="${NPROC_PER_NODE}" \
+    -m scripts.train \
     experiment=moss_audio_tokenizer_flow \
+    "trainer.devices=${NPROC_PER_NODE}" \
     "$@"
 fi
 

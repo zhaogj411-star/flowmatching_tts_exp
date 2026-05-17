@@ -13,6 +13,8 @@ import hydra
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from scripts.factory import extract_state_dict
+
 
 def _is_main_process() -> bool:
     return int(os.environ.get("RANK", "0")) == 0
@@ -31,6 +33,21 @@ def _set_seed(seed: int | None) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _clean_state_dict_keys(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    cleaned = {}
+    prefixes = ("module.", "model.", "_orig_mod.", "ema.ema_model.")
+    for key, value in state_dict.items():
+        changed = True
+        while changed:
+            changed = False
+            for prefix in prefixes:
+                if key.startswith(prefix):
+                    key = key[len(prefix) :]
+                    changed = True
+        cleaned[key] = value
+    return cleaned
+
+
 @hydra.main(version_base=None, config_path="./configs", config_name="train")
 def main(cfg: DictConfig) -> None:
     OmegaConf.resolve(cfg)
@@ -44,7 +61,8 @@ def main(cfg: DictConfig) -> None:
     model = hydra.utils.instantiate(cfg.model)
 
     if cfg.get("pretrain_ckpt_path") is not None:
-        model_state_dict = torch.load(cfg.pretrain_ckpt_path, map_location="cpu", weights_only=False)["state_dict"]
+        checkpoint = torch.load(cfg.pretrain_ckpt_path, map_location="cpu", weights_only=False)
+        model_state_dict = _clean_state_dict_keys(extract_state_dict(checkpoint, export_ema=True))
         missing_keys = []
         for name, param in model.named_parameters():
             if name in model_state_dict and param.shape == model_state_dict[name].shape:

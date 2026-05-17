@@ -8,7 +8,7 @@ from typing import Iterable
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 from torch.utils.data._utils.collate import default_collate
 
 try:
@@ -250,6 +250,77 @@ class MossAudioTokenizerFlowDataset(Dataset):
                 raise ValueError(f"Expected collated {key} to have shape (B,C,T), got {tuple(audio.shape)}")
             collated[key] = audio.contiguous()
         return collated
+
+
+class _RepeatDataset(Dataset):
+    def __init__(self, dataset: Dataset, repeat: int) -> None:
+        if repeat < 1:
+            raise ValueError("repeat must be >= 1.")
+        self.dataset = dataset
+        self.repeat = repeat
+
+    def __len__(self) -> int:
+        return len(self.dataset) * self.repeat
+
+    def __getitem__(self, index: int):
+        return self.dataset[index % len(self.dataset)]
+
+
+class MossAudioTokenizerFlowDataModule:
+    """Small train.py-compatible data module for paired coarse->clean crops."""
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        train_batch_size: int = 4,
+        num_workers: int = 8,
+        pin_memory: bool = True,
+        prefetch_factor: int = 2,
+        persistent_workers: bool = True,
+        shuffle: bool = True,
+        drop_last: bool = False,
+        split_seed: int = 666,
+        repeat: int = 1,
+    ) -> None:
+        self.dataset = dataset
+        self.train_batch_size = int(train_batch_size)
+        self.num_workers = int(num_workers)
+        self.pin_memory = bool(pin_memory)
+        self.prefetch_factor = int(prefetch_factor)
+        self.persistent_workers = bool(persistent_workers)
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+        self.split_seed = int(split_seed)
+        self.repeat = int(repeat)
+        self.train_dataset: Dataset | None = None
+
+    def setup(self, stage: str | None = None) -> None:
+        self.train_dataset = self.dataset if self.repeat == 1 else _RepeatDataset(self.dataset, self.repeat)
+
+    def _loader_kwargs(self) -> dict:
+        kwargs = {
+            "num_workers": self.num_workers,
+            "pin_memory": self.pin_memory,
+            "collate_fn": MossAudioTokenizerFlowDataset.collate_fn,
+        }
+        if self.num_workers > 0:
+            kwargs["prefetch_factor"] = self.prefetch_factor
+            kwargs["persistent_workers"] = self.persistent_workers
+        return kwargs
+
+    def train_dataloader(self) -> DataLoader:
+        if self.train_dataset is None:
+            self.setup()
+        assert self.train_dataset is not None
+        generator = torch.Generator().manual_seed(self.split_seed)
+        return DataLoader(
+            self.train_dataset,
+            batch_size=self.train_batch_size,
+            shuffle=self.shuffle,
+            drop_last=self.drop_last,
+            generator=generator,
+            **self._loader_kwargs(),
+        )
 
 
 if __name__ == "__main__":

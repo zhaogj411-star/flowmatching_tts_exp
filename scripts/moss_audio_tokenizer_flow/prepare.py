@@ -608,9 +608,13 @@ def _infer_paths_on_device(
 
     config = AutoConfig.from_pretrained(str(ckpt), trust_remote_code=True)
     config.attention_implementation = "flash_attention_2"
+    if hasattr(config, "compute_dtype"):
+        config.compute_dtype = "bf16"
     model = AutoModel.from_pretrained(str(ckpt), trust_remote_code=True, config=config).eval()
     if hasattr(model, "set_attention_implementation"):
         model.set_attention_implementation("flash_attention_2")
+    if hasattr(model, "set_compute_dtype"):
+        model.set_compute_dtype("bf16")
     model = model.to(device)
     print(
         f"[{tag}] tokenizer attention_implementation="
@@ -955,6 +959,7 @@ def cmd_synthesize(args: argparse.Namespace) -> None:
     if global_num_shards > 1:
         items = _shard_items(items, global_shard_index, global_num_shards)
     max_input_sec = None if args.max_input_duration_seconds <= 0 else float(args.max_input_duration_seconds)
+    codec_chunk_duration = None if args.codec_chunk_duration <= 0 else float(args.codec_chunk_duration)
     pairs_out = Path(args.output_jsonl).absolute()
     pairs_out.parent.mkdir(parents=True, exist_ok=True)
     if not args.pairs_jsonl_append:
@@ -977,7 +982,7 @@ def cmd_synthesize(args: argparse.Namespace) -> None:
         paths_base_for_rel=paths_base,
         output_ext=args.output_ext,
         pairs_jsonl=pairs_out,
-        codec_chunk_duration=args.codec_chunk_duration,
+        codec_chunk_duration=codec_chunk_duration,
         max_input_duration_sec=max_input_sec,
         device=sel_device,
         decode_first_n_quantizer_layers=args.decode_first_n_quantizer_layers,
@@ -1043,10 +1048,10 @@ def main() -> None:
     s.add_argument(
         "--codec_chunk_duration",
         type=float,
-        default=None,
+        default=10.0,
         help=(
             "Optional: stream MOSS encode/decode in N-second chunks (model chunk_duration). "
-            "Default: off (use --max_input_duration_seconds to cap long files instead)."
+            "Default: 10. Use 0 to disable chunked tokenizer inference."
         ),
     )
     s.add_argument(

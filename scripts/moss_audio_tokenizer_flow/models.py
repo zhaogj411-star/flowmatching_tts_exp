@@ -3,7 +3,7 @@ from __future__ import annotations
 """
 MOSS 音频 tokenizer 流匹配速度场模型。
 
-将 FlowDec 风格的复数谱特征 patch 化后送入 UViT，预测与干净谱之间的条件流速度。
+将 FlowDec 风格的复数谱特征 patch 化后送入 UViT，预测 coarse 谱到 clean 谱的条件流速度。
 
 设计约定
 --------
@@ -16,19 +16,13 @@ MOSS 音频 tokenizer 流匹配速度场模型。
 """
 
 import math
-from typing import Tuple
 
 import torch
 from torch import nn
 import torch.nn.functional as F
 
 from scripts.backbone.uvit.uvit import UViT
-from scripts.moss_audio_tokenizer_flow.audio import (
-    FlowDecFeatureExtractor,
-    onesided_stft_freq_bins,
-    onesided_stft_num_frames,
-    validate_stft_patch_grid,
-)
+from scripts.moss_audio_tokenizer_flow.audio import FlowDecFeatureExtractor, validate_stft_patch_grid
 from tqdm import tqdm
 
 
@@ -65,7 +59,10 @@ class MossAudioTokenizerFlow(nn.Module):
 
     ``segment_length_samples`` 是所有尺寸的唯一锚点，初始化时校验其 STFT 输出
     ``F×T`` 恰好整除 ``patch_size_freq×patch_size_time``，之后不再需要任何动态 padding。
-    推理时 ``enhance`` 在波形层面按 ``segment_length_samples`` 分段处理。
+    默认训练目标是直接的 restoration bridge:
+    ``x_t = (1-t) * coarse + t * clean``，目标速度为 ``clean - coarse``。
+    这比从随机噪声生成 clean 更贴近“给定 coarse audio 还原 clean audio”的任务。
+    需要做旧版噪声起点对照时可把 ``flow_start`` 设为 ``"noise"``。
     """
 
     def __init__(
@@ -87,9 +84,10 @@ class MossAudioTokenizerFlow(nn.Module):
         uvit_qkv_bias: bool = False,
         uvit_use_checkpoint: bool = False,
         uvit_skip: bool = True,
-        uvit_use_position_embedding: bool = False,
-        uvit_position_encoding_type: str = "learnable",
+        uvit_use_position_embedding: bool = True,
+        uvit_position_encoding_type: str = "sinusoidal",
         feature_scale: float = 0.05,
+        flow_start: str = "coarse",
         flow_noise_scale: float = 1.0,
         condition_noise_scale: float = 0.0,
     ):
@@ -99,6 +97,9 @@ class MossAudioTokenizerFlow(nn.Module):
         if feature_scale <= 0.0:
             raise ValueError(f"feature_scale must be positive, got {feature_scale}")
         self.feature_scale = float(feature_scale)
+        if flow_start not in {"coarse", "coarse_noise", "noise"}:
+            raise ValueError("flow_start must be one of: 'coarse', 'coarse_noise', 'noise'.")
+        self.flow_start = flow_start
         self.flow_noise_scale = float(flow_noise_scale)
         self.condition_noise_scale = float(condition_noise_scale)
         self.patch_size_freq = int(patch_size_freq)
@@ -200,7 +201,7 @@ class MossAudioTokenizerFlow(nn.Module):
 
         return torch.cat([flow_time_token, patch_tokens], dim=1)
 
-    def forward(
+    def predict_velocity(
         self,
         interp_state_spec: torch.Tensor,
         conditioning_spec: torch.Tensor,
@@ -229,32 +230,92 @@ class MossAudioTokenizerFlow(nn.Module):
             )
         return velocity_field
 
-    def flow_matching_loss(self, clean_waveform: torch.Tensor, coarse_waveform: torch.Tensor) -> torch.Tensor:
-        """条件流匹配损失：在 coarse 条件下，学习从纯噪声到 clean 的常量速度场。"""
+    def forward(
+        self,
+        interp_state_spec: torch.Tensor,
+        conditioning_spec: torch.Tensor | None = None,
+        flow_time: torch.Tensor | None = None,
+        *,
+        return_metrics: bool = False,
+    ):
+        """Velocity prediction or training loss.
+
+        ``model(interp_spec, cond_spec, t)`` keeps the old velocity-prediction API.
+        ``model(clean_waveform, coarse_waveform, return_metrics=True)`` is the
+        training path used by DDP/Accelerate so gradient synchronization sees a
+        normal module forward.
+        """
+        if flow_time is None:
+            if conditioning_spec is None:
+                raise ValueError("coarse_waveform/conditioning_spec is required.")
+            if interp_state_spec.ndim != 3 or conditioning_spec.ndim != 3:
+                raise ValueError(
+                    "Training forward expects clean/coarse waveforms with shape [B,C,T]. "
+                    f"Got {tuple(interp_state_spec.shape)} and {tuple(conditioning_spec.shape)}."
+                )
+            return self.flow_matching_loss(
+                clean_waveform=interp_state_spec,
+                coarse_waveform=conditioning_spec,
+                return_metrics=return_metrics,
+            )
+        if conditioning_spec is None:
+            raise ValueError("conditioning_spec is required for velocity prediction.")
+        return self.predict_velocity(interp_state_spec, conditioning_spec, flow_time)
+
+    def _flow_source_spec(self, clean_spec: torch.Tensor, coarse_spec: torch.Tensor) -> torch.Tensor:
+        if self.flow_start == "coarse":
+            return coarse_spec
+        noise_spec = self.flow_noise_scale * torch.randn_like(clean_spec)
+        if self.flow_start == "coarse_noise":
+            return coarse_spec + noise_spec
+        return noise_spec
+
+    def flow_matching_loss(
+        self,
+        clean_waveform: torch.Tensor,
+        coarse_waveform: torch.Tensor,
+        *,
+        return_metrics: bool = False,
+    ):
+        """条件流匹配损失：默认学习从 coarse 谱到 clean 谱的常量速度场。"""
         network_dtype = self.patch_embed.weight.dtype
         with torch.no_grad():
             clean_spec = self._normalize_feature(self.waveform_to_feature(clean_waveform)).to(network_dtype)
-            conditioning_spec = self._normalize_feature(self.waveform_to_feature(coarse_waveform)).to(network_dtype)
+            coarse_spec = self._normalize_feature(self.waveform_to_feature(coarse_waveform)).to(network_dtype)
+            conditioning_spec = coarse_spec
+            if self.condition_noise_scale > 0.0 and self.training:
+                conditioning_spec = conditioning_spec + self.condition_noise_scale * torch.randn_like(conditioning_spec)
 
         batch_size = clean_spec.shape[0]
         flow_time_uniform = torch.rand(batch_size, device=clean_spec.device, dtype=network_dtype)
 
-        noise_spec = self.flow_noise_scale * torch.randn_like(clean_spec)
-
+        source_spec = self._flow_source_spec(clean_spec, coarse_spec)
         broadcast_shape = (batch_size,) + (1,) * (clean_spec.ndim - 1)
         interp_state_spec = (
-            (1.0 - flow_time_uniform.view(broadcast_shape)) * noise_spec
+            (1.0 - flow_time_uniform.view(broadcast_shape)) * source_spec
             + flow_time_uniform.view(broadcast_shape) * clean_spec
         )
-        target_velocity = clean_spec - noise_spec
-        predicted_velocity = self.forward(interp_state_spec, conditioning_spec, flow_time_uniform)
-        return F.mse_loss(predicted_velocity, target_velocity.to(predicted_velocity.dtype))
+        target_velocity = clean_spec - source_spec
+        predicted_velocity = self.predict_velocity(interp_state_spec, conditioning_spec, flow_time_uniform)
+        loss = F.mse_loss(predicted_velocity, target_velocity.to(predicted_velocity.dtype))
+        if not return_metrics:
+            return loss
+        with torch.no_grad():
+            metrics = {
+                "flow/source_target_mse": F.mse_loss(source_spec.float(), clean_spec.float()),
+                "flow/target_velocity_rms": target_velocity.float().pow(2).mean().sqrt(),
+                "flow/pred_velocity_rms": predicted_velocity.float().pow(2).mean().sqrt(),
+                "flow/velocity_error_rms": (predicted_velocity.float() - target_velocity.float()).pow(2).mean().sqrt(),
+                "flow/time_mean": flow_time_uniform.float().mean(),
+            }
+        return loss, metrics
 
     @torch.no_grad()
     def enhance_feature(
         self,
         conditioning_spectrogram: torch.Tensor,
         integration_steps: int = 32,
+        progress: bool = False,
     ) -> torch.Tensor:
         """对单段标准尺寸谱特征做欧拉积分流增强。
 
@@ -263,27 +324,38 @@ class MossAudioTokenizerFlow(nn.Module):
                 尺寸须与 ``segment_length_samples`` 对应的标准谱图一致。
             integration_steps: ODE 欧拉积分步数。
         """
+        conditioning_for_model = conditioning_spectrogram
         if self.condition_noise_scale > 0.0:
-            conditioning_spectrogram = (
-                conditioning_spectrogram + self.condition_noise_scale * torch.randn_like(conditioning_spectrogram)
+            conditioning_for_model = conditioning_for_model + self.condition_noise_scale * torch.randn_like(
+                conditioning_for_model
             )
-        interp_state_spec = self.flow_noise_scale * torch.randn_like(conditioning_spectrogram)
+        if self.flow_start == "noise":
+            interp_state_spec = self.flow_noise_scale * torch.randn_like(conditioning_spectrogram)
+        elif self.flow_start == "coarse_noise":
+            interp_state_spec = conditioning_spectrogram + self.flow_noise_scale * torch.randn_like(
+                conditioning_spectrogram
+            )
+        else:
+            interp_state_spec = conditioning_spectrogram.clone()
         delta_flow_time = 1.0 / float(integration_steps)
 
-        for step_index in tqdm(range(integration_steps), desc="Enhancing feature"):
+        iterator = range(integration_steps)
+        if progress:
+            iterator = tqdm(iterator, desc="Enhancing feature")
+        for step_index in iterator:
             mid_flow_time = torch.full(
-                (conditioning_spectrogram.shape[0],),
+                (conditioning_for_model.shape[0],),
                 (step_index + 0.5) / integration_steps,
-                device=conditioning_spectrogram.device,
-                dtype=conditioning_spectrogram.dtype,
+                device=conditioning_for_model.device,
+                dtype=conditioning_for_model.dtype,
             )
-            velocity = self.forward(interp_state_spec, conditioning_spectrogram, mid_flow_time)
+            velocity = self.predict_velocity(interp_state_spec, conditioning_for_model, mid_flow_time)
             interp_state_spec = interp_state_spec + delta_flow_time * velocity
 
         return interp_state_spec
 
     @torch.no_grad()
-    def enhance(self, coarse_waveform: torch.Tensor, steps: int = 32) -> torch.Tensor:
+    def enhance(self, coarse_waveform: torch.Tensor, steps: int = 32, progress: bool = False) -> torch.Tensor:
         """端到端增强：按 ``segment_length_samples`` 分段处理，先拼接频谱，再统一 iSTFT。
 
         最后一段不足 ``segment_length_samples`` 时右侧零补齐，处理完成后裁回原始长度。
@@ -301,7 +373,7 @@ class MossAudioTokenizerFlow(nn.Module):
                 waveform_chunk = F.pad(waveform_chunk, (0, seg_len - waveform_chunk.shape[-1]))
 
             conditioning_spec = self._normalize_feature(self.waveform_to_feature(waveform_chunk))
-            enhanced_spec = self.enhance_feature(conditioning_spec, integration_steps=steps)
+            enhanced_spec = self.enhance_feature(conditioning_spec, integration_steps=steps, progress=progress)
             enhanced_specs.append(self._denormalize_feature(enhanced_spec))
 
         concatenated_spec = torch.cat(enhanced_specs, dim=-1)

@@ -1,7 +1,7 @@
 torch
 torchaudio
 transformers
-lightning
+accelerate
 hydra-core
 omegaconf
 ema-pytorch

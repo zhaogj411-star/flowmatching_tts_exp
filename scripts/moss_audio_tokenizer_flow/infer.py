@@ -21,15 +21,23 @@ def _audio_files(path: Path) -> list[Path]:
 
 def _state_dict_from_checkpoint(path: str) -> dict[str, torch.Tensor]:
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    state = ckpt.get("state_dict", ckpt)
+    state = (
+        ckpt.get("ema_model_state_dict")
+        or ckpt.get("model_state_dict")
+        or ckpt.get("state_dict")
+        or ckpt.get("module")
+        or ckpt
+    )
     cleaned = {}
     for key, value in state.items():
-        if key.startswith("model."):
-            cleaned[key[len("model.") :]] = value
-        elif key.startswith("ema.ema_model."):
-            cleaned[key[len("ema.ema_model.") :]] = value
-        else:
-            cleaned[key] = value
+        changed = True
+        while changed:
+            changed = False
+            for prefix in ("module.", "model.", "_orig_mod.", "ema.ema_model."):
+                if key.startswith(prefix):
+                    key = key[len(prefix) :]
+                    changed = True
+        cleaned[key] = value
     return cleaned
 
 
@@ -53,7 +61,7 @@ def load_model(config: str, checkpoint: str, device: str) -> MossAudioTokenizerF
 def main() -> None:
     parser = argparse.ArgumentParser(description="Enhance MOSS-Audio-Tokenizer reconstructed audio with a flow model.")
     parser.add_argument("--config", required=True, help="Experiment yaml, e.g. scripts/configs/experiment/moss_audio_tokenizer_flow.yaml")
-    parser.add_argument("--checkpoint", required=True, help="Lightning ckpt or exported model state dict")
+    parser.add_argument("--checkpoint", required=True, help="Accelerate checkpoint or exported model state dict")
     parser.add_argument("--input", required=True, help="A coarse audio file or directory")
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--steps", type=int, default=32)
@@ -71,10 +79,9 @@ def main() -> None:
         out_path = out_root / rel.parent / f"{path.stem}_flow{args.ext}"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         wav = load_audio(str(path), model.sample_rate, model.channels).unsqueeze(0).to(args.device)
-        enhanced = model.enhance(wav, steps=args.steps).squeeze(0)
+        enhanced = model.enhance(wav, steps=args.steps, progress=True).squeeze(0)
         save_audio(str(out_path), enhanced, model.sample_rate)
 
 
 if __name__ == "__main__":
     main()
-

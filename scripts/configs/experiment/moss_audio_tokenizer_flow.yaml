@@ -1,0 +1,95 @@
+# @package _global_
+
+project_name: moss_audio_tokenizer_flow
+tags: ["audioEnhancement", "flowmatching", "MOSS-Audio-Tokenizer", "UViT", "accelerate"]
+seed: null
+resume_from_ckpt: null
+pretrain_ckpt_path: null
+checkpoint_every_n_train_steps: 3000
+
+data:
+  _target_: scripts.moss_audio_tokenizer_flow.dataset.MossAudioTokenizerFlowDataModule
+  dataset:
+    _target_: scripts.moss_audio_tokenizer_flow.dataset.MossAudioTokenizerFlowDataset
+    manifest_path: ${paths.work_dir}/data/pairs.jsonl
+    clean_dir: null
+    coarse_dir: null
+    sample_rate: 48000
+    # 65280/256=255 -> torch.stft(center=True) has T=256 frames.
+    # n_fft=1022 -> F=512 bins. Both divide cleanly by 4x4 patches.
+    audio_length: 65280
+    channels: 2
+    random_crop: true
+    # Decode one pair once and return several aligned crops. Effective samples
+    # per optimizer step per GPU = train_batch_size * num_crops.
+    num_crops: 4
+    dataset_length: 100000000
+  train_batch_size: 4
+  shuffle: true
+  drop_last: false
+  repeat: 1
+  pin_memory: true
+  num_workers: 8
+  prefetch_factor: 2
+  persistent_workers: true
+  split_seed: 666
+
+model:
+  _target_: scripts.moss_audio_tokenizer_flow.models.MossAudioTokenizerFlow
+  sample_rate: 48000
+  channels: 2
+  n_fft: 1022
+  hop_length: 256
+  alpha: 0.5
+  beta: 0.15
+  patch_size_freq: 4
+  patch_size_time: 4
+  segment_length_samples: ${data.dataset.audio_length}
+  uvit_embed_dim: 1024
+  uvit_depth: 21
+  uvit_num_heads: 16
+  uvit_max_token_nums: 10000
+  uvit_mlp_ratio: 4.0
+  uvit_qkv_bias: false
+  uvit_use_checkpoint: false
+  uvit_skip: true
+  uvit_use_position_embedding: true
+  uvit_position_encoding_type: learnable
+  feature_scale: 0.05
+  # This is the important restoration objective:
+  # x_t = (1 - t) * coarse + t * clean, v = clean - coarse.
+  # Set to "noise" only for the old noise->clean generative objective.
+  flow_start: noise
+  flow_noise_scale: 1.0
+  condition_noise_scale: 0.0
+
+trainer:
+  max_epochs: 10000000
+  max_steps: -1
+  log_every_n_steps: 5
+  accumulate_grad_batches: 1
+  gradient_clip_algorithm: norm
+  gradient_clip_val: 1.0
+  find_unused_parameters: false
+
+wrapper:
+  _target_: scripts.moss_audio_tokenizer_flow.wrapper.MossAudioTokenizerFlowTrainingWrapper
+  learning_rate: 2e-4
+  weight_decay: 0.0
+  num_warmup_updates: 1000
+  use_lr_decay: true
+  fused_adamw: false
+  use_ema: true
+  ema_beta: 0.9999
+  ema_update_after_step: 1000
+  ema_update_every: 1
+  ema_include_online_model: false
+  refresh_dataset_every: 10000
+  log_samples: true
+  sample:
+    sample_dir: ${paths.output_dir}/samples
+    sample_every: 500
+    sample_first: true
+    sample_num: 4
+    steps: 32
+    sample_rate: 48000

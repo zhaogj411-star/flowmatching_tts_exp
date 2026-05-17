@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 import torchaudio
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel
 
 
 # -----------------------------------------------------------------------------
@@ -82,7 +82,21 @@ def main() -> None:
     print(f"[tokenizer] output={output_path}")
     print(f"[tokenizer] device={DEVICE}", flush=True)
 
-    model = AutoModel.from_pretrained(str(checkpoint), trust_remote_code=True).eval().to(DEVICE)
+    config = AutoConfig.from_pretrained(str(checkpoint), trust_remote_code=True)
+    config.attention_implementation = "flash_attention_2"
+    if hasattr(config, "compute_dtype"):
+        config.compute_dtype = "bf16"
+    model = AutoModel.from_pretrained(str(checkpoint), trust_remote_code=True, config=config).eval()
+    if hasattr(model, "set_attention_implementation"):
+        model.set_attention_implementation("flash_attention_2")
+    if hasattr(model, "set_compute_dtype"):
+        model.set_compute_dtype("bf16")
+    model = model.to(DEVICE)
+    print(
+        "[tokenizer] attention_implementation="
+        f"{getattr(model.config, 'attention_implementation', 'unknown')}",
+        flush=True,
+    )
 
     sample_rate = int(model.sampling_rate)
     num_channels = int(model.config.number_channels)

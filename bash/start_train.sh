@@ -14,7 +14,7 @@ if [[ ! -x "${ACCELERATE}" ]]; then
 fi
 
 NUM_PROCESSES="${NUM_PROCESSES:-8}"
-EXPERIMENT="${EXPERIMENT:-f5_tts_chartextencoder_melvocos}"
+EXPERIMENT="${EXPERIMENT:-moss_audio_tokenizer_flow}"
 
 exec "${ACCELERATE}" launch \
   --num_processes "${NUM_PROCESSES}" \
