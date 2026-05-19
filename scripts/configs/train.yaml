@@ -13,7 +13,6 @@ resume_from_ckpt: null
 pretrain_ckpt_path: null
 
 trainer:
-  devices: 1 # for documentation/overrides; launch process count is controlled by accelerate
   precision: 16-mixed # 16-mixed | bf16-mixed | 32
   max_epochs: 10000000
   max_steps: -1

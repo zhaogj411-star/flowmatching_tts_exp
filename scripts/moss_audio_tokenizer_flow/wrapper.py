@@ -56,6 +56,19 @@ def _elapsed_since(start: float, device: torch.device) -> float:
     return time.perf_counter() - start
 
 
+def _distributed_startup_message(accelerator: Accelerator) -> str:
+    env_keys = ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT")
+    env = ", ".join(f"{key}={os.environ.get(key, '<unset>')}" for key in env_keys)
+    return (
+        "Accelerate distributed state: "
+        f"num_processes={accelerator.num_processes}, "
+        f"process_index={accelerator.process_index}, "
+        f"local_process_index={accelerator.local_process_index}, "
+        f"distributed_type={accelerator.distributed_type}; "
+        f"env: {env}"
+    )
+
+
 def _grad_norm(parameters, norm_type: float = 2.0, device: torch.device | None = None) -> torch.Tensor:
     grad_norms = [param.grad.detach().float().norm(norm_type) for param in parameters if param.grad is not None]
     if not grad_norms:
@@ -473,6 +486,7 @@ class MossAudioTokenizerFlowTrainingWrapper:
         log_every_n_steps = int(self.trainer_cfg.get("log_every_n_steps", 10))
         gradient_clip_val = self.trainer_cfg.get("gradient_clip_val")
 
+        accelerator.print(_distributed_startup_message(accelerator))
         accelerator.print(f"Starting MOSS flow Accelerate training with {accelerator.num_processes} process(es).")
         for epoch in range(start_epoch, max_epochs):
             sampler = getattr(train_dataloader, "sampler", None)

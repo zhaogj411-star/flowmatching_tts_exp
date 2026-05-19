@@ -65,6 +65,12 @@ def main() -> None:
     parser.add_argument("--input", required=True, help="A coarse audio file or directory")
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument(
+        "--segment_batch_size",
+        type=int,
+        default=1,
+        help="Batch this many fixed-length segments from one long audio during enhance().",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--ext", default=".wav")
     args = parser.parse_args()
@@ -79,7 +85,12 @@ def main() -> None:
         out_path = out_root / rel.parent / f"{path.stem}_flow{args.ext}"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         wav = load_audio(str(path), model.sample_rate, model.channels).unsqueeze(0).to(args.device)
-        enhanced = model.enhance(wav, steps=args.steps, progress=True).squeeze(0)
+        enhanced = model.enhance(
+            wav,
+            steps=args.steps,
+            progress=True,
+            segment_batch_size=args.segment_batch_size,
+        ).squeeze(0)
         save_audio(str(out_path), enhanced, model.sample_rate)
 
 

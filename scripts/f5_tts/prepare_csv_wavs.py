@@ -38,6 +38,21 @@ from scripts.f5_tts.model.utils import convert_char_to_pinyin
 
 PRETRAINED_VOCAB_PATH = Path(__file__).resolve().parent / "assets" / "Emilia_ZH_EN_pinyin_vocab.txt"
 
+
+def write_char_vocab(vocab_path, text_vocab_set):
+    vocab = set(text_vocab_set)
+    vocab.add(" ")
+    vocab.discard("")
+    vocab = {token for token in vocab if token == " " or not token.isspace()}
+
+    with open(vocab_path, "w", encoding="utf-8") as f:
+        f.write(" \n")
+        for token in sorted(vocab - {" "}):
+            f.write(token + "\n")
+
+    return len(vocab)
+
+
 # Configuration constants
 BATCH_SIZE = 100  # Batch size for text conversion
 MAX_WORKERS = max(1, multiprocessing.cpu_count() - 1)  # Leave one CPU free
@@ -252,14 +267,13 @@ def save_prepped_dataset(out_dir, result, duration_list, text_vocab_set, is_fine
     if is_finetune:
         file_vocab_finetune = PRETRAINED_VOCAB_PATH.as_posix()
         shutil.copy2(file_vocab_finetune, voca_out_path)
+        vocab_size = len(text_vocab_set)
     else:
-        with open(voca_out_path.as_posix(), "w") as f:
-            for vocab in sorted(text_vocab_set):
-                f.write(vocab + "\n")
+        vocab_size = write_char_vocab(voca_out_path, text_vocab_set)
 
     dataset_name = out_dir.stem
     print(f"\nFor {dataset_name}, sample count: {len(result)}")
-    print(f"For {dataset_name}, vocab size is: {len(text_vocab_set)}")
+    print(f"For {dataset_name}, vocab size is: {vocab_size}")
     print(f"For {dataset_name}, total {sum(duration_list) / 3600:.2f} hours")
 
 

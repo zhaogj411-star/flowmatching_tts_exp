@@ -156,6 +156,8 @@ class CFM(nn.Module):
         t_inter=0.1,
         edit_mask=None,
         text_lens: int["b"] | None = None,
+        return_trajectory=True,
+        sample_dtype: torch.dtype | None = None,
     ):
         self.eval()
         # raw wave
@@ -165,7 +167,9 @@ class CFM(nn.Module):
         if cond.ndim == 2:
             cond, lens = self._encode_raw_audio(cond, lens, self.device)
 
-        cond = cond.to(device=self.device, dtype=next(self.parameters()).dtype)
+        model_dtype = next(self.parameters()).dtype
+        sample_dtype = sample_dtype or model_dtype
+        cond = cond.to(device=self.device, dtype=sample_dtype)
         if lens is not None:
             lens = lens.to(device=cond.device, dtype=torch.long)
 
@@ -176,6 +180,8 @@ class CFM(nn.Module):
         # text
 
         text, text_lens = self._prepare_text(text, device, text_lens=text_lens)
+        if torch.is_tensor(text) and torch.is_floating_point(text):
+            text = text.to(dtype=sample_dtype)
         assert text.shape[0] == batch
 
         # duration
@@ -225,7 +231,7 @@ class CFM(nn.Module):
                     cond=step_cond,
                     text=text,
                     text_lens=text_lens,
-                    time=t,
+                    time=t.to(dtype=sample_dtype),
                     mask=mask,
                     drop_audio_cond=False,
                     drop_text=False,
@@ -239,7 +245,7 @@ class CFM(nn.Module):
                 cond=step_cond,
                 text=text,
                 text_lens=text_lens,
-                time=t,
+                time=t.to(dtype=sample_dtype),
                 mask=mask,
                 cfg_infer=True,
                 cache=True,
@@ -275,15 +281,19 @@ class CFM(nn.Module):
         trajectory = odeint(fn, y0, t, **self.odeint_kwargs)
         self.transformer.clear_cache()
 
-        sampled = trajectory[-1]
+        sampled = trajectory[-1] if return_trajectory else trajectory[-1].clone()
         out = sampled
         out = torch.where(cond_mask, cond, out)
         if exists(vocoder):
             out = self._denormalize_audio(out).permute(0, 2, 1)
             out = vocoder(out)
-            trajectory = self._denormalize_audio(trajectory)
+            if return_trajectory:
+                trajectory = self._denormalize_audio(trajectory)
 
-        return out, trajectory
+        if return_trajectory:
+            return out, trajectory
+        del trajectory
+        return out, None
 
     def forward(
         self,

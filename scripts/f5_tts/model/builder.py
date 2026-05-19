@@ -8,6 +8,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from scripts.f5_tts.model.backbones.dit import DiT
+from scripts.f5_tts.model.backbones.longcat_audiodit import LongCatAudioDiT
 from scripts.f5_tts.model.backbones.mmdit import MMDiT
 from scripts.f5_tts.model.backbones.unett import UNetT
 from scripts.f5_tts.model.cfm import CFM
@@ -15,6 +16,7 @@ from scripts.f5_tts.model.cfm import CFM
 
 BACKBONES = {
     "DiT": DiT,
+    "LongCatAudioDiT": LongCatAudioDiT,
     "MMDiT": MMDiT,
     "UNetT": UNetT,
 }

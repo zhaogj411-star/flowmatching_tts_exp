@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import torch
-from torch.utils.data import DataLoader, Dataset, SequentialSampler
+from torch.utils.data import DataLoader, Dataset, IterableDataset, SequentialSampler
 
-from scripts.f5_tts.model.dataset import CustomDataset, DynamicBatchSampler, PairedTensorDataset, collate_fn
+from scripts.f5_tts.model.dataset import CustomDataset, DynamicBatchSampler, PairedTensorDataset, PairedWebDataset, collate_fn
 
 
 class F5TTSCustomDataset(CustomDataset):
@@ -11,6 +11,10 @@ class F5TTSCustomDataset(CustomDataset):
 
 
 class F5TTSPairedTensorDataset(PairedTensorDataset):
+    collate_fn = staticmethod(collate_fn)
+
+
+class F5TTSPairedWDSDataset(PairedWebDataset):
     collate_fn = staticmethod(collate_fn)
 
 
@@ -31,6 +35,32 @@ class _RepeatDataset(Dataset):
 
     def get_frame_len(self, index: int):
         return self.dataset.get_frame_len(index % len(self.dataset))
+
+
+class _RepeatIterableDataset(IterableDataset):
+    collate_fn = staticmethod(collate_fn)
+
+    def __init__(self, dataset: IterableDataset, repeat: int) -> None:
+        if repeat < 1:
+            raise ValueError("repeat must be >= 1.")
+        self.dataset = dataset
+        self.repeat = repeat
+        self.handles_distributed_sharding = bool(getattr(dataset, "handles_distributed_sharding", False))
+
+    def __len__(self) -> int:
+        return len(self.dataset) * self.repeat  # type: ignore[arg-type]
+
+    def set_epoch(self, epoch: int) -> None:
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(epoch)
+
+    def set_rank_batch_size(self, batch_size: int) -> None:
+        if hasattr(self.dataset, "set_rank_batch_size"):
+            self.dataset.set_rank_batch_size(batch_size)
+
+    def __iter__(self):
+        for _ in range(self.repeat):
+            yield from self.dataset
 
 
 class F5TTSDataModule:
@@ -66,7 +96,15 @@ class F5TTSDataModule:
         self.train_dataset = None
 
     def setup(self, stage: str | None = None) -> None:
-        self.train_dataset = self.dataset if self.repeat == 1 else _RepeatDataset(self.dataset, self.repeat)
+        if isinstance(self.dataset, IterableDataset):
+            self.train_dataset = self.dataset if self.repeat == 1 else _RepeatIterableDataset(self.dataset, self.repeat)
+        else:
+            self.train_dataset = self.dataset if self.repeat == 1 else _RepeatDataset(self.dataset, self.repeat)
+
+    @property
+    def handles_distributed_sharding(self) -> bool:
+        dataset = self.train_dataset if self.train_dataset is not None else self.dataset
+        return bool(getattr(dataset, "handles_distributed_sharding", False))
 
     def _loader_kwargs(self):
         kwargs = {
@@ -82,6 +120,22 @@ class F5TTSDataModule:
     def train_dataloader(self):
         if self.train_dataset is None:
             self.setup()
+
+        if isinstance(self.train_dataset, IterableDataset):
+            if self.batch_size_type != "sample":
+                raise ValueError("Iterable F5-TTS datasets only support batch_size_type='sample'.")
+            if hasattr(self.train_dataset, "set_rank_batch_size"):
+                self.train_dataset.set_rank_batch_size(self.train_batch_size)
+            loader_kwargs = self._loader_kwargs()
+            if self.num_workers > 0:
+                loader_kwargs["persistent_workers"] = False
+            return DataLoader(
+                self.train_dataset,
+                batch_size=self.train_batch_size,
+                shuffle=False,
+                drop_last=self.drop_residual,
+                **loader_kwargs,
+            )
 
         if self.batch_size_type == "sample":
             generator = torch.Generator().manual_seed(self.split_seed)

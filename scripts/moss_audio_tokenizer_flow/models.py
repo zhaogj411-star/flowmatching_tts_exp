@@ -26,6 +26,14 @@ from scripts.moss_audio_tokenizer_flow.audio import FlowDecFeatureExtractor, val
 from tqdm import tqdm
 
 
+def _spec_mean_std_metrics(prefix: str, spec: torch.Tensor) -> dict[str, torch.Tensor]:
+    spec_f = spec.detach().float()
+    return {
+        f"spec/{prefix}_mean": spec_f.mean(),
+        f"spec/{prefix}_std": spec_f.std(unbiased=False),
+    }
+
+
 def sinusoidal_timestep_embedding(scalar_inputs: torch.Tensor, embedding_dim: int) -> torch.Tensor:
     """将标量（流时刻、patch 索引等）映射为正弦位置式向量。
 
@@ -86,6 +94,7 @@ class MossAudioTokenizerFlow(nn.Module):
         uvit_skip: bool = True,
         uvit_use_position_embedding: bool = True,
         uvit_position_encoding_type: str = "sinusoidal",
+        output_mlp_ratio: float = 4.0,
         feature_scale: float = 0.05,
         flow_start: str = "coarse",
         flow_noise_scale: float = 1.0,
@@ -134,14 +143,13 @@ class MossAudioTokenizerFlow(nn.Module):
             kernel_size=(self.patch_size_freq, self.patch_size_time),
             stride=(self.patch_size_freq, self.patch_size_time),
         )
-        self.depatchify_conv_transpose = nn.ConvTranspose2d(
-            uvit_embed_dim,
-            num_feat_channels,
-            kernel_size=(self.patch_size_freq, self.patch_size_time),
-            stride=(self.patch_size_freq, self.patch_size_time),
+        self.patch_output_dim = num_feat_channels * self.patch_size_freq * self.patch_size_time
+        output_mlp_hidden_dim = max(int(uvit_embed_dim * output_mlp_ratio), uvit_embed_dim, self.patch_output_dim)
+        self.mlp_proj = nn.Sequential(
+            nn.Linear(uvit_embed_dim, output_mlp_hidden_dim),
+            nn.GELU(),
+            nn.Linear(output_mlp_hidden_dim, self.patch_output_dim),
         )
-        nn.init.xavier_uniform_(self.depatchify_conv_transpose.weight)
-        nn.init.zeros_(self.depatchify_conv_transpose.bias)
 
         # 流时刻正弦编码 → embed_dim，用于生成序列头部的时刻 token（U-ViT 风格）。
         timestep_sinusoid_dim = 256
@@ -201,6 +209,29 @@ class MossAudioTokenizerFlow(nn.Module):
 
         return torch.cat([flow_time_token, patch_tokens], dim=1)
 
+    def _depatchify_patch_tokens(self, patch_tokens: torch.Tensor) -> torch.Tensor:
+        """Patch tokens ``[B, N, C*pf*pt]`` → spec ``[B, C, F, T]``."""
+        batch_size, num_tokens, patch_dim = patch_tokens.shape
+        if num_tokens != self.num_tokens_per_segment:
+            raise RuntimeError(f"Unexpected patch token count {num_tokens}, expected {self.num_tokens_per_segment}")
+        if patch_dim != self.patch_output_dim:
+            raise RuntimeError(f"Unexpected patch token dim {patch_dim}, expected {self.patch_output_dim}")
+
+        patches = patch_tokens.reshape(
+            batch_size,
+            self.num_patches_freq,
+            self.num_patches_time,
+            self.feat_channels,
+            self.patch_size_freq,
+            self.patch_size_time,
+        )
+        return patches.permute(0, 3, 1, 4, 2, 5).reshape(
+            batch_size,
+            self.feat_channels,
+            self.num_freq_bins,
+            self.num_time_frames,
+        ).contiguous()
+
     def predict_velocity(
         self,
         interp_state_spec: torch.Tensor,
@@ -219,10 +250,8 @@ class MossAudioTokenizerFlow(nn.Module):
         backbone_output = self.backbone(tokens_with_time)
         # 剥离序列头部的时刻 token，只取 patch token 部分。
         patch_output = backbone_output[:, 1:, :]
-        backbone_output = patch_output.transpose(1, 2).reshape(
-            tokens_with_time.shape[0], -1, self.num_patches_freq, self.num_patches_time
-        )
-        velocity_field = self.depatchify_conv_transpose(backbone_output)
+        patch_output = self.mlp_proj(patch_output)
+        velocity_field = self._depatchify_patch_tokens(patch_output)
         expected_shape = (self.num_freq_bins, self.num_time_frames)
         if velocity_field.shape[-2:] != expected_shape:
             raise RuntimeError(
@@ -308,6 +337,9 @@ class MossAudioTokenizerFlow(nn.Module):
                 "flow/velocity_error_rms": (predicted_velocity.float() - target_velocity.float()).pow(2).mean().sqrt(),
                 "flow/time_mean": flow_time_uniform.float().mean(),
             }
+            metrics.update(_spec_mean_std_metrics("source", source_spec))
+            metrics.update(_spec_mean_std_metrics("clean", clean_spec))
+            metrics.update(_spec_mean_std_metrics("coarse", coarse_spec))
         return loss, metrics
 
     @torch.no_grad()
@@ -355,15 +387,23 @@ class MossAudioTokenizerFlow(nn.Module):
         return interp_state_spec
 
     @torch.no_grad()
-    def enhance(self, coarse_waveform: torch.Tensor, steps: int = 32, progress: bool = False) -> torch.Tensor:
-        """端到端增强：按 ``segment_length_samples`` 分段处理，先拼接频谱，再统一 iSTFT。
+    def enhance(
+        self,
+        coarse_waveform: torch.Tensor,
+        steps: int = 32,
+        progress: bool = False,
+        segment_batch_size: int = 1,
+    ) -> torch.Tensor:
+        """端到端增强：按 ``segment_length_samples`` 分段，可将多个分段组 batch 处理。
 
         最后一段不足 ``segment_length_samples`` 时右侧零补齐，处理完成后裁回原始长度。
         """
+        input_batch_size = coarse_waveform.shape[0]
         total_samples = coarse_waveform.shape[-1]
         seg_len = self.segment_length_samples
+        segment_batch_size = max(int(segment_batch_size), 1)
 
-        enhanced_specs: list[torch.Tensor] = []
+        waveform_chunks: list[torch.Tensor] = []
         for seg_start in range(0, total_samples, seg_len):
             seg_end = seg_start + seg_len
             waveform_chunk = coarse_waveform[..., seg_start:seg_end]
@@ -371,12 +411,33 @@ class MossAudioTokenizerFlow(nn.Module):
             # 最后一段不足时右侧补零，保证 STFT 输出恰好为标准 F×T。
             if waveform_chunk.shape[-1] < seg_len:
                 waveform_chunk = F.pad(waveform_chunk, (0, seg_len - waveform_chunk.shape[-1]))
+            waveform_chunks.append(waveform_chunk)
 
-            conditioning_spec = self._normalize_feature(self.waveform_to_feature(waveform_chunk))
+        enhanced_specs: list[torch.Tensor] = []
+        iterator = range(0, len(waveform_chunks), segment_batch_size)
+        if progress:
+            iterator = tqdm(iterator, desc="Enhancing segment batches")
+        for chunk_start in iterator:
+            waveform_batch = torch.cat(waveform_chunks[chunk_start : chunk_start + segment_batch_size], dim=0)
+            conditioning_spec = self._normalize_feature(self.waveform_to_feature(waveform_batch))
             enhanced_spec = self.enhance_feature(conditioning_spec, integration_steps=steps, progress=progress)
             enhanced_specs.append(self._denormalize_feature(enhanced_spec))
 
-        concatenated_spec = torch.cat(enhanced_specs, dim=-1)
-        total_padded_samples = len(enhanced_specs) * seg_len
+        n_segments = len(waveform_chunks)
+        spec_segments = torch.cat(enhanced_specs, dim=0)
+        spec_segments = spec_segments.reshape(
+            n_segments,
+            input_batch_size,
+            spec_segments.shape[1],
+            spec_segments.shape[2],
+            spec_segments.shape[3],
+        )
+        concatenated_spec = spec_segments.permute(1, 2, 3, 0, 4).reshape(
+            input_batch_size,
+            spec_segments.shape[2],
+            spec_segments.shape[3],
+            n_segments * spec_segments.shape[4],
+        )
+        total_padded_samples = n_segments * seg_len
         enhanced_waveform = self.feature_to_waveform(concatenated_spec, total_padded_samples)
         return enhanced_waveform[..., :total_samples]

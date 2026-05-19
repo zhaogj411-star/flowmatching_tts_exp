@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import random
+import tarfile
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 import torchaudio
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, IterableDataset, Sampler, get_worker_info
 from tqdm import tqdm
 
 
@@ -53,6 +56,59 @@ def _first_existing(row: dict[str, Any], names: tuple[str, ...]) -> Any:
         if name in row and row[name] is not None:
             return row[name]
     raise KeyError(f"None of the fields exist in row: {names}")
+
+
+def _torch_load_bytes(data: bytes) -> Any:
+    try:
+        return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(io.BytesIO(data), map_location="cpu")
+
+
+def _scalar_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return int(default)
+    if torch.is_tensor(value):
+        return int(value.reshape(-1)[0].item())
+    return int(value)
+
+
+def _normalize_feature(feature: torch.Tensor, mean: Any, std: Any) -> torch.Tensor:
+    mean_tensor = torch.as_tensor(mean, dtype=feature.dtype)
+    std_tensor = torch.as_tensor(std, dtype=feature.dtype)
+    if torch.any(std_tensor <= 0):
+        raise ValueError("std_scale must be > 0.")
+    if mean_tensor.numel() > 1:
+        mean_tensor = mean_tensor.view(1, -1)
+    if std_tensor.numel() > 1:
+        std_tensor = std_tensor.view(1, -1)
+    return (feature - mean_tensor) / std_tensor
+
+
+def _as_name_list(value: str | list[str] | tuple[str, ...] | None) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        names = [item.strip() for item in value.split(",")]
+        return [item for item in names if item]
+    return [str(item) for item in value]
+
+
+def _distributed_rank_world() -> tuple[int, int]:
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        rank = int(torch.distributed.get_rank())
+        world_size = int(torch.distributed.get_world_size())
+    return rank, max(1, world_size)
+
+
+def _split_wds_member_name(name: str) -> tuple[str, str] | None:
+    base = Path(name).name
+    if "." not in base:
+        return None
+    key, field = base.split(".", 1)
+    return key, field
 
 
 class CustomDataset(Dataset):
@@ -243,6 +299,236 @@ class PairedTensorDataset(Dataset):
             "prompt": item.get("prompt", ""),
             "audio_path": item.get("audio_path", ""),
         }
+
+
+class PairedWebDataset(IterableDataset):
+    """Stream paired latent/text tensors from AudioDiT-style WebDataset shards.
+
+    The expected shard members are written by ``prepare_paired_from_export.py``:
+    ``latent.pth`` [C,T], ``valid_latent_tokens.pth``, ``text.pth`` [T,D],
+    ``valid_text_tokens.pth``, and ``json`` metadata.
+    """
+
+    handles_distributed_sharding = True
+
+    def __init__(
+        self,
+        data_path: str,
+        split_names: str | list[str] | tuple[str, ...] | None = None,
+        shard_glob: str | None = None,
+        feature_dim: int | None = 128,
+        text_dim: int | None = 768,
+        normalize_audio: bool = True,
+        mean_scale: float | list[float] | torch.Tensor = 0.0,
+        std_scale: float | list[float] | torch.Tensor = 1.0,
+        seed: int = 666,
+        shuffle_shards: bool = True,
+        repeat: int = 1,
+        dataset_length: int | None = None,
+        samples_per_shard: int = 10_000,
+        max_shards: int | None = None,
+        max_samples: int | None = None,
+        min_audio_frames: int = 1,
+        max_audio_frames: int | None = None,
+        skip_errors: bool = True,
+        **_: Any,
+    ) -> None:
+        self.data_path = Path(data_path)
+        self.split_names = _as_name_list(split_names)
+        self.shard_glob = shard_glob
+        self.feature_dim = None if feature_dim is None else int(feature_dim)
+        self.text_dim = None if text_dim is None else int(text_dim)
+        self.normalize_audio = bool(normalize_audio)
+        self.mean_scale = mean_scale
+        self.std_scale = std_scale
+        self.seed = int(seed)
+        self.shuffle_shards = bool(shuffle_shards)
+        self.repeat = max(1, int(repeat))
+        self.samples_per_shard = max(1, int(samples_per_shard))
+        self.max_samples = None if max_samples is None else max(1, int(max_samples))
+        self._use_done_length = max_shards is None and self.max_samples is None
+        self.min_audio_frames = max(1, int(min_audio_frames))
+        self.max_audio_frames = None if max_audio_frames is None else max(1, int(max_audio_frames))
+        self.skip_errors = bool(skip_errors)
+        self.epoch = 0
+        self.rank_batch_size: int | None = None
+
+        self.shards = self._discover_shards()
+        if max_shards is not None:
+            self.shards = self.shards[: max(1, int(max_shards))]
+        if not self.shards:
+            raise FileNotFoundError(f"No WebDataset tar shards found under {self.data_path}")
+
+        self.total_samples = self._infer_total_samples(dataset_length)
+
+    def _discover_shards(self) -> list[Path]:
+        if self.data_path.is_file():
+            if self.data_path.suffix == ".tar":
+                return [self.data_path]
+            with self.data_path.open("r", encoding="utf-8") as f:
+                return sorted(Path(line.strip()) for line in f if line.strip())
+
+        roots = [self.data_path / name for name in self.split_names] if self.split_names else [self.data_path]
+        shards: list[Path] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            if self.shard_glob:
+                shards.extend(path for path in root.glob(self.shard_glob) if path.is_file())
+            else:
+                shards.extend(path for path in root.glob("*.tar") if path.is_file())
+                shards.extend(path for path in root.glob("*/*.tar") if path.is_file())
+        return sorted(set(shards))
+
+    def _infer_total_samples(self, dataset_length: int | None) -> int:
+        if dataset_length is not None:
+            return max(1, int(dataset_length))
+        if self.max_samples is not None:
+            return self.max_samples * self.repeat
+
+        total = 0
+        for parent in sorted({path.parent for path in self.shards}):
+            for done_path in parent.glob("*.done"):
+                try:
+                    total += int(json.loads(done_path.read_text(encoding="utf-8")).get("written", 0))
+                except Exception:
+                    continue
+
+        if total > 0 and self._use_done_length:
+            return total * self.repeat
+
+        return len(self.shards) * self.samples_per_shard * self.repeat
+
+    def __len__(self) -> int:
+        _, world_size = _distributed_rank_world()
+        return self._process_sample_limit(world_size)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def set_rank_batch_size(self, batch_size: int) -> None:
+        self.rank_batch_size = max(1, int(batch_size))
+
+    def _process_sample_limit(self, world_size: int) -> int:
+        limit = max(1, self.total_samples // max(1, int(world_size)))
+        if self.rank_batch_size is not None and limit >= self.rank_batch_size:
+            limit = (limit // self.rank_batch_size) * self.rank_batch_size
+        return max(1, limit)
+
+    def _ordered_shards(self, repeat_idx: int) -> list[Path]:
+        shards = list(self.shards)
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self.epoch * 1_000_003 + repeat_idx)
+            rng.shuffle(shards)
+        return shards
+
+    def _decode_sample(self, raw: dict[str, bytes], shard_path: Path, key: str) -> dict[str, Any] | None:
+        required = ("latent.pth", "valid_latent_tokens.pth", "text.pth", "valid_text_tokens.pth")
+        if any(field not in raw for field in required):
+            return None
+
+        latent = _torch_load_bytes(raw["latent.pth"])
+        valid_latent = _scalar_int(_torch_load_bytes(raw["valid_latent_tokens.pth"]), default=0)
+        audio = _feature_time_major(latent, feature_dim=self.feature_dim)
+        audio_len = max(1, min(valid_latent, int(audio.shape[0])))
+        if self.max_audio_frames is not None:
+            audio_len = min(audio_len, self.max_audio_frames)
+        if audio_len < self.min_audio_frames:
+            return None
+        audio = audio[:audio_len].contiguous()
+        if self.normalize_audio:
+            audio = _normalize_feature(audio, self.mean_scale, self.std_scale)
+
+        text = _to_tensor(_torch_load_bytes(raw["text.pth"])).float()
+        if text.ndim == 3 and text.shape[0] == 1:
+            text = text.squeeze(0)
+        if text.ndim != 2:
+            raise ValueError(f"Expected text embedding [T,D], got {tuple(text.shape)} from {shard_path}:{key}")
+        if self.text_dim is not None and int(text.shape[-1]) != self.text_dim:
+            raise ValueError(
+                f"Expected text embedding dim {self.text_dim}, got {int(text.shape[-1])} from {shard_path}:{key}"
+            )
+        text_len = _scalar_int(_torch_load_bytes(raw["valid_text_tokens.pth"]), default=int(text.shape[0]))
+        text_len = max(1, min(text_len, int(text.shape[0])))
+        text = text[:text_len].contiguous()
+
+        meta: dict[str, Any] = {}
+        if "json" in raw:
+            try:
+                meta = json.loads(raw["json"].decode("utf-8"))
+            except Exception:
+                meta = {}
+
+        return {
+            "audio": audio,
+            "audio_lengths": torch.tensor(int(audio.shape[0]), dtype=torch.long),
+            "text": text,
+            "text_lengths": torch.tensor(text_len, dtype=torch.long),
+            "prompt": meta.get("prompt", ""),
+            "audio_path": meta.get("audio_path", ""),
+        }
+
+    def _iter_shard(self, shard_path: Path):
+        current_key: str | None = None
+        current: dict[str, bytes] = {}
+        try:
+            with tarfile.open(shard_path, "r:*") as tar:
+                for member in tar:
+                    if not member.isfile():
+                        continue
+                    parsed = _split_wds_member_name(member.name)
+                    if parsed is None:
+                        continue
+                    key, field = parsed
+                    if field not in {"json", "latent.pth", "valid_latent_tokens.pth", "text.pth", "valid_text_tokens.pth"}:
+                        continue
+                    if current_key is not None and key != current_key:
+                        sample = self._decode_sample(current, shard_path, current_key)
+                        if sample is not None:
+                            yield sample
+                        current = {}
+                    current_key = key
+                    extracted = tar.extractfile(member)
+                    if extracted is not None:
+                        current[field] = extracted.read()
+
+                if current_key is not None:
+                    sample = self._decode_sample(current, shard_path, current_key)
+                    if sample is not None:
+                        yield sample
+        except Exception:
+            if not self.skip_errors:
+                raise
+
+    def __iter__(self):
+        rank, world_size = _distributed_rank_world()
+        worker = get_worker_info()
+        worker_id = int(worker.id) if worker is not None else 0
+        num_workers = int(worker.num_workers) if worker is not None else 1
+        global_workers = max(1, world_size * num_workers)
+        global_worker_id = rank * num_workers + worker_id
+        process_limit = self._process_sample_limit(world_size)
+        worker_limit = process_limit // num_workers + (1 if worker_id < process_limit % num_workers else 0)
+        yielded = 0
+        cycle_idx = 0
+
+        while yielded < worker_limit:
+            made_progress = False
+            repeat_idx = cycle_idx % self.repeat
+            for shard_idx, shard_path in enumerate(self._ordered_shards(repeat_idx + cycle_idx // self.repeat)):
+                if shard_idx % global_workers != global_worker_id:
+                    continue
+                for sample in self._iter_shard(shard_path):
+                    yield sample
+                    yielded += 1
+                    made_progress = True
+                    if yielded >= worker_limit:
+                        return
+                    if self.max_samples is not None and yielded >= self.max_samples:
+                        return
+            if not made_progress:
+                return
+            cycle_idx += 1
 
 
 # Dynamic Batch Sampler

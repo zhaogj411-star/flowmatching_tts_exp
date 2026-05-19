@@ -105,7 +105,7 @@ wrapper:
   noise_scheduler: null
   bnb_optimizer: false
   fused_adamw: false
-  use_lr_decay: true
+  lr_schedule: warmup_linear_decay
   use_ema: true
   ema_beta: 0.9999
   ema_update_after_step: 0

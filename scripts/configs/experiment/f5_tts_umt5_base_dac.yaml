@@ -9,7 +9,7 @@ checkpoint_every_n_train_steps: 1000
 
 audio_codec:
   _target_: scripts.f5_tts.representations.audio.DACAudioCodec
-  dac_path: ${paths.root_dir}/ckpts/dac/vae_128d_48k.pth
+  dac_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/DiffSynth-Studio/models/vae_128d_48k.pth
   sample_rate: 48000
   hop_length: 960
   feature_dim: 128
@@ -29,17 +29,37 @@ text_encoder:
   local_files_only: true
   output_dim: 768
   normalize: true
+  add_input_embeddings: true
+  fix_mistral_regex: false
 
 data:
   _target_: scripts.f5_tts.dataset.F5TTSDataModule
   dataset:
-    _target_: scripts.f5_tts.dataset.F5TTSCustomDataset
-    data_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/flowmatching_tts_exp/data/zh_en_100k_char
-    audio_type: raw
-    preprocessed_audio: false
-    target_sample_rate: ${audio_codec.sample_rate}
-    hop_length: ${audio_codec.hop_length}
+    _target_: scripts.f5_tts.dataset.F5TTSPairedWDSDataset
+    data_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/data/wan_cache_paired_wds
     feature_dim: ${audio_codec.feature_dim}
+    text_dim: ${text_encoder.output_dim}
+    normalize_audio: true
+    mean_scale: ${audio_codec.mean_scale}
+    std_scale: ${audio_codec.std_scale}
+    seed: 666
+    shuffle_shards: true
+    samples_per_shard: 10000
+    max_audio_frames: ${audio_codec.max_frames}
+    cache:
+      prepare_script: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/MOVA-audio/scripts/audiodit/prepare_paired_from_export.py
+      model_dir: meituan-longcat/LongCat-AudioDiT-3.5B
+      hf_cache_dir: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/MOVA-audio/ckpt
+      tokenizer_model: ${text_encoder.model_name}
+      max_token_len: ${text_encoder.max_length}
+      encoder_dtype: ${text_encoder.dtype}
+      text_norm_feat: ${text_encoder.normalize}
+      text_add_embed: ${text_encoder.add_input_embeddings}
+      tokenizer_fix_mistral_regex: ${text_encoder.fix_mistral_regex}
+      dac_path: ${audio_codec.dac_path}
+      target_sample_rate: ${audio_codec.sample_rate}
+      hop_length: ${audio_codec.hop_length}
+      expected_latent_frames: ${audio_codec.max_frames}
   pin_memory: true
   train_batch_size: 12
   batch_size_type: sample
@@ -47,7 +67,7 @@ data:
   repeat: 1
   num_workers: 8
   prefetch_factor: 2
-  persistent_workers: true
+  persistent_workers: false
   split_seed: 666
 
 model:
@@ -95,16 +115,16 @@ wrapper:
     feature_dim: ${audio_codec.feature_dim}
     audio_channels: ${audio_codec.audio_channels}
     max_frames: ${audio_codec.max_frames}
-    load_model: true
+    load_model: false
     mean_scale: ${audio_codec.mean_scale}
     std_scale: ${audio_codec.std_scale}
-  learning_rate: 2e-4
-  weight_decay: 0.0
-  num_warmup_updates: 0
+  learning_rate: 1e-4
+  weight_decay: 0.1
+  num_warmup_updates: 10000
   noise_scheduler: null
   bnb_optimizer: false
   fused_adamw: false
-  use_lr_decay: true
+  lr_schedule: constant
   use_ema: true
   ema_beta: 0.9999
   ema_update_after_step: 0

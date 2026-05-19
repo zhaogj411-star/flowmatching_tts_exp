@@ -5,7 +5,7 @@ tags: ["tts", "flowmatching", "f5-tts", "char", "melvocos"]
 seed: null
 resume_from_ckpt: null
 pretrain_ckpt_path: null
-checkpoint_every_n_train_steps: 1000
+checkpoint_every_n_train_steps: 10000
 
 audio_codec:
   _target_: scripts.f5_tts.representations.audio.MelAudioCodec
@@ -32,7 +32,7 @@ data:
   _target_: scripts.f5_tts.dataset.F5TTSDataModule
   dataset:
     _target_: scripts.f5_tts.dataset.F5TTSCustomDataset
-    data_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/flowmatching_tts_exp/data/zh_en_100k_char
+    data_path: /inspire/qb-ilm2/project/embodied-multimodality/public/zhaoguojie/flowmatching_tts_exp/data/all_tts_data
     audio_type: raw
     preprocessed_audio: false
     target_sample_rate: ${audio_codec.target_sample_rate}
@@ -85,13 +85,13 @@ trainer:
 wrapper:
   _target_: scripts.f5_tts.wrapper.F5TTSAccelerateTrainer
   audio_codec: ${audio_codec}
-  learning_rate: 2e-4
-  weight_decay: 0.0
+  learning_rate: 5e-5
+  weight_decay: 0.01
   num_warmup_updates: 0
   noise_scheduler: null
   bnb_optimizer: false
   fused_adamw: false
-  use_lr_decay: true
+  lr_schedule: warmup_linear_decay
   use_ema: true
   ema_beta: 0.9999
   ema_update_after_step: 0

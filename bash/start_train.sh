@@ -14,7 +14,17 @@ if [[ ! -x "${ACCELERATE}" ]]; then
 fi
 
 NUM_PROCESSES="${NUM_PROCESSES:-8}"
-EXPERIMENT="${EXPERIMENT:-moss_audio_tokenizer_flow}"
+if [[ -z "${EXPERIMENT:-}" && $# -gt 0 && "$1" != *=* ]]; then
+  EXPERIMENT="$1"
+  shift
+fi
+
+if [[ -z "${EXPERIMENT:-}" ]]; then
+  echo "ERROR: experiment name is required." >&2
+  echo "Usage: EXPERIMENT=<experiment_name> bash/start_train.sh [hydra_overrides...]" >&2
+  echo "   or: bash/start_train.sh <experiment_name> [hydra_overrides...]" >&2
+  exit 2
+fi
 
 exec "${ACCELERATE}" launch \
   --num_processes "${NUM_PROCESSES}" \
@@ -22,5 +32,4 @@ exec "${ACCELERATE}" launch \
   --dynamo_backend no \
   -m scripts.train \
   "experiment=${EXPERIMENT}" \
-  "trainer.devices=${NUM_PROCESSES}" \
   "$@"

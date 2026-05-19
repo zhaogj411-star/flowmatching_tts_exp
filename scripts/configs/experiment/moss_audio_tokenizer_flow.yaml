@@ -5,7 +5,7 @@ tags: ["audioEnhancement", "flowmatching", "MOSS-Audio-Tokenizer", "UViT", "acce
 seed: null
 resume_from_ckpt: null
 pretrain_ckpt_path: null
-checkpoint_every_n_train_steps: 3000
+checkpoint_every_n_train_steps: 2000
 
 data:
   _target_: scripts.moss_audio_tokenizer_flow.dataset.MossAudioTokenizerFlowDataModule
@@ -55,7 +55,7 @@ model:
   uvit_skip: true
   uvit_use_position_embedding: true
   uvit_position_encoding_type: learnable
-  feature_scale: 0.05
+  feature_scale: 0.11
   # This is the important restoration objective:
   # x_t = (1 - t) * coarse + t * clean, v = clean - coarse.
   # Set to "noise" only for the old noise->clean generative objective.
@@ -84,7 +84,7 @@ wrapper:
   ema_update_after_step: 1000
   ema_update_every: 1
   ema_include_online_model: false
-  refresh_dataset_every: 10000
+  refresh_dataset_every: 1000
   log_samples: true
   sample:
     sample_dir: ${paths.output_dir}/samples
